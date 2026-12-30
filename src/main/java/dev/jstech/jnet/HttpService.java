@@ -23,7 +23,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.UUID;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -47,57 +47,119 @@ public final class HttpService {
         thread.setDaemon(true);
         return thread;
     });
-    private static final Map<String, Job> JOBS = new ConcurrentHashMap<>();
+    private static final Set<Job> JOBS = ConcurrentHashMap.newKeySet();
 
     private HttpService() {
     }
 
-    /** Queues a GET; returns a random, machine-scoped id or an error. */
-    public static synchronized StartResult start(final String machineKey, final String rawUrl) {
+    /** Queues a GET and gives its foreground process a private, in-memory handle. */
+    static synchronized StartResult start(final String machineKey, final String rawUrl) {
         cleanup();
         if (machineKey == null || machineKey.isBlank()) {
             return StartResult.fail("no machine identity");
         }
-        final long active = JOBS.values().stream().filter(job -> job.machineKey.equals(machineKey)
+        final long active = JOBS.stream().filter(job -> job.machineKey.equals(machineKey)
                 && !job.done()).count();
         if (active >= MAX_JOBS_PER_MACHINE || JOBS.size() >= MAX_JOBS) {
             return StartResult.fail("HTTP request limit reached");
         }
-        final String id = UUID.randomUUID().toString().replace("-", "");
-        final Job job = new Job(machineKey, id, rawUrl == null ? "" : rawUrl.strip());
-        JOBS.put(key(machineKey, id), job);
+        final Job job = new Job(machineKey, rawUrl == null ? "" : rawUrl.strip());
+        JOBS.add(job);
         CompletableFuture.runAsync(() -> execute(job), EXECUTOR);
-        return StartResult.ok(id);
+        return StartResult.ok(new Transfer(job));
     }
 
-    /** Finds a result only inside the requesting machine's scope. */
-    public static Result result(final String machineKey, final String id) {
+    /** Reads the result held by that foreground process's private transfer handle. */
+    static Result result(final Transfer transfer) {
         cleanup();
-        if (machineKey == null || id == null) {
+        if (transfer == null) {
             return null;
         }
-        final Job job = JOBS.get(key(machineKey, id));
-        return job == null ? null : new Result(job.state.get().name(), job.statusCode, job.message, job.body, job.url);
+        final Job job = transfer.job;
+        return job == null ? null : new Result(job.state.get().name(), job.statusCode, job.message, job.body,
+                job.url, job.contentType);
+    }
+
+    /** Cancels a request when its foreground terminal process is interrupted. */
+    static void cancel(final Transfer transfer) {
+        if (transfer == null) {
+            return;
+        }
+        final Job job = transfer.job;
+        if (job == null) {
+            return;
+        }
+        final Socket socket;
+        synchronized (job) {
+            if (job.done()) {
+                JOBS.remove(job);
+                return;
+            }
+            job.cancelled = true;
+            socket = job.activeSocket;
+        }
+        if (socket != null) {
+            try {
+                socket.close();
+            } catch (final Exception ignored) {
+                // Closing is best-effort; the worker also checks its cancellation flag.
+            }
+        }
+    }
+
+    /** Drops a finished result after its foreground command has consumed it. */
+    static void forget(final Transfer transfer) {
+        if (transfer == null) {
+            return;
+        }
+        final Job job = transfer.job;
+        if (job != null && job.done()) {
+            JOBS.remove(job);
+        }
     }
 
     private static void execute(final Job job) {
         try {
+            if (job.cancelled) {
+                return;
+            }
             final URI uri = safeUri(job.url);
-            final Response response = request(uri);
-            job.statusCode = response.statusCode;
-            job.body = response.body;
-            if (response.statusCode >= 300 && response.statusCode < 400) {
-                job.message = "redirect refused (HTTP " + response.statusCode + ")";
-                job.state.set(State.ERROR);
-            } else if (response.statusCode >= 200 && response.statusCode < 300) {
-                job.state.set(State.DONE);
-            } else {
-                job.message = "HTTP " + response.statusCode;
-                job.state.set(State.HTTP_ERROR);
+            if (job.cancelled) {
+                return;
+            }
+            final Response response = request(uri, job);
+            synchronized (job) {
+                if (job.cancelled) {
+                    return;
+                }
+                job.statusCode = response.statusCode;
+                job.body = response.body;
+                job.contentType = response.contentType;
+                if (response.statusCode >= 300 && response.statusCode < 400) {
+                    job.message = "redirect refused (HTTP " + response.statusCode + ")";
+                    job.state.set(State.ERROR);
+                } else if (response.statusCode >= 200 && response.statusCode < 300) {
+                    job.state.set(State.DONE);
+                } else {
+                    job.message = "HTTP " + response.statusCode;
+                    job.state.set(State.HTTP_ERROR);
+                }
             }
         } catch (final Exception error) {
-            job.message = safeMessage(error);
-            job.state.set(State.ERROR);
+            synchronized (job) {
+                if (!job.cancelled) {
+                    job.message = safeMessage(error);
+                    job.state.set(State.ERROR);
+                }
+            }
+        } finally {
+            job.activeSocket = null;
+            if (job.cancelled) {
+                synchronized (job) {
+                    job.state.set(State.CANCELLED);
+                }
+                JOBS.remove(job);
+            }
         }
     }
 
@@ -146,7 +208,7 @@ public final class HttpService {
         return uri;
     }
 
-    private static Response request(final URI uri) throws Exception {
+    private static Response request(final URI uri, final Job job) throws Exception {
         final String host = hostName(uri);
         final int port = uri.getPort() == -1 ? (uri.getScheme().equalsIgnoreCase("https") ? 443 : 80) : uri.getPort();
         final InetAddress[] addresses = InetAddress.getAllByName(host);
@@ -158,24 +220,36 @@ public final class HttpService {
         }
         Exception lastFailure = null;
         for (final InetAddress address : addresses) {
+            if (job.cancelled) {
+                throw new InterruptedException("HTTP request cancelled");
+            }
             try {
-                return requestAt(uri, host, port, address);
+                return requestAt(uri, host, port, address, job);
             } catch (final Exception failure) {
+                if (job.cancelled) {
+                    throw failure;
+                }
                 lastFailure = failure;
             }
         }
         throw lastFailure == null ? new IllegalArgumentException("host has no usable address") : lastFailure;
     }
 
-    private static Response requestAt(final URI uri, final String host, final int port, final InetAddress address)
+    private static Response requestAt(final URI uri, final String host, final int port, final InetAddress address,
+                                      final Job job)
             throws Exception {
         try (Socket plain = new Socket()) {
+            job.activeSocket = plain;
+            if (job.cancelled) {
+                throw new InterruptedException("HTTP request cancelled");
+            }
             plain.connect(new InetSocketAddress(address, port), 5_000);
             plain.setSoTimeout(15_000);
             Socket transport = plain;
             if (uri.getScheme().equalsIgnoreCase("https")) {
                 final SSLSocket tls = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
                         .createSocket(plain, host, port, true);
+                job.activeSocket = tls;
                 final SSLParameters parameters = tls.getSSLParameters();
                 parameters.setEndpointIdentificationAlgorithm("HTTPS");
                 if (!(address instanceof Inet6Address) && !isIpv4Literal(host)) {
@@ -192,7 +266,7 @@ public final class HttpService {
                 final String path = (uri.getRawPath() == null || uri.getRawPath().isEmpty() ? "/" : uri.getRawPath())
                         + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
                 final String request = "GET " + path + " HTTP/1.1\r\nHost: " + authority
-                        + "\r\nUser-Agent: JNet/0.1 (Minecraft add-on)\r\nAccept: text/*, application/json, "
+                        + "\r\nUser-Agent: JNet/0.1.1 (Minecraft add-on)\r\nAccept: text/*, application/json, "
                         + "application/xml;q=0.9, */*;q=0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
                 output.write(request.getBytes(StandardCharsets.US_ASCII));
                 output.flush();
@@ -201,10 +275,13 @@ public final class HttpService {
                         new DeadlineInputStream(transport, transport.getInputStream(), deadline));
                 return readResponse(input);
             } finally {
+                job.activeSocket = null;
                 if (transport != plain) {
                     transport.close();
                 }
             }
+        } finally {
+            job.activeSocket = null;
         }
     }
 
@@ -259,7 +336,8 @@ public final class HttpService {
                 readToEnd(input, body);
             }
         }
-        return new Response(statusCode, body.toString(StandardCharsets.UTF_8));
+        return new Response(statusCode, body.toString(StandardCharsets.UTF_8),
+                headers.getOrDefault("content-type", ""));
     }
 
     private static Map<String, String> readHeaders(final InputStream input) throws Exception {
@@ -457,30 +535,27 @@ public final class HttpService {
                 : message.substring(0, Math.min(message.length(), 180));
     }
 
-    private static String key(final String machine, final String id) {
-        return machine + "\u0000" + id;
-    }
-
     private static void cleanup() {
         final long cutoff = System.currentTimeMillis() - JOB_TTL_MILLIS;
-        JOBS.entrySet().removeIf(entry -> entry.getValue().created < cutoff);
+        JOBS.removeIf(job -> job.created < cutoff && job.done());
     }
 
-    private enum State { PENDING, DONE, HTTP_ERROR, ERROR }
+    private enum State { PENDING, DONE, HTTP_ERROR, ERROR, CANCELLED }
 
     private static final class Job {
         private final String machineKey;
-        private final String id;
         private final String url;
         private final long created = System.currentTimeMillis();
         private final AtomicReference<State> state = new AtomicReference<>(State.PENDING);
         private volatile int statusCode;
         private volatile String message = "";
         private volatile String body = "";
+        private volatile String contentType = "";
+        private volatile Socket activeSocket;
+        private volatile boolean cancelled;
 
-        private Job(final String machineKey, final String id, final String url) {
+        private Job(final String machineKey, final String url) {
             this.machineKey = machineKey;
-            this.id = id;
             this.url = url;
         }
 
@@ -489,7 +564,7 @@ public final class HttpService {
         }
     }
 
-    private record Response(int statusCode, String body) { }
+    private record Response(int statusCode, String body, String contentType) { }
 
     /** Applies one absolute response deadline, rather than allowing an endless slow-drip response. */
     private static final class DeadlineInputStream extends InputStream {
@@ -526,10 +601,18 @@ public final class HttpService {
         }
     }
 
-    public record StartResult(boolean ok, String id, String error) {
-        static StartResult ok(final String id) { return new StartResult(true, id, ""); }
-        static StartResult fail(final String error) { return new StartResult(false, "", error); }
+    record StartResult(boolean ok, Transfer transfer, String error) {
+        static StartResult ok(final Transfer transfer) { return new StartResult(true, transfer, ""); }
+        static StartResult fail(final String error) { return new StartResult(false, null, error); }
     }
 
-    public record Result(String state, int statusCode, String message, String body, String url) { }
+    static final class Transfer {
+        private final Job job;
+
+        private Transfer(final Job job) {
+            this.job = job;
+        }
+    }
+
+    record Result(String state, int statusCode, String message, String body, String url, String contentType) { }
 }

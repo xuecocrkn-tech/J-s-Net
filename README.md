@@ -1,6 +1,6 @@
 # J's Net
 
-J's Net is an add-on for J's Computers in J's Tech Series. It provides asynchronous outbound HTTP(S) GET requests from in-game computers through the terminal.
+J's Net is an add-on for J's Computers in J's Tech Series. It provides outbound HTTP(S) GET requests from in-game computers through ordinary foreground terminal commands.
 
 ## Compatibility
 
@@ -12,19 +12,17 @@ J's Net is an add-on for J's Computers in J's Tech Series. It provides asynchron
 
 ## In-game behavior
 
-The computer must be connected to an in-game data network that has a reachable, online Mainframe. The check is performed when the command is invoked. HTTP work runs asynchronously on the Minecraft server, not on a client, and the request ID is scoped to the originating computer. A request cannot be read from another machine, even if the ID is known.
-
-Terminal commands:
+The computer must be connected to an in-game data network with a reachable, online Mainframe. The check is performed when a command is invoked. HTTP work runs asynchronously on the Minecraft server; the terminal waits for the command without blocking the server tick. There is no request-ID or polling step.
 
 ```text
-wget https://example.com/ [file]
-wget --status <id> [file]
+wget https://example.com/
+wget https://example.com/page ./page.html
 curl https://example.com/
-curl --status <id>
-curl --read <id>
 ```
 
-`wget` queues a GET request and saves the completed response as UTF-8 text to the requested file (or a filename derived from the URL). The computer needs a filesystem. `curl` queues a GET; use `--status` to check it and `--read` to print up to 16 KiB of its text response.
+`wget` saves the UTF-8 response to a filename derived from the URL. When the response has `Content-Type: text/html`, the automatic filename ends in `.html` (unless it already ends in `.html` or `.htm`); a URL with no filename or a trailing slash becomes `index.html` for an HTML response. For other response types, the URL path leaf is used, or `index` if the path has no filename. An explicitly supplied destination is used as typed. The computer needs a filesystem.
+
+`curl` prints the response body directly in the terminal, up to 16 KiB of displayed text. Both commands run as normal foreground terminal jobs; Ctrl+C interrupts the active request and returns the prompt.
 
 ### Σ / Σ# support
 
@@ -32,7 +30,7 @@ This API-23-compatible release does not add `JNet.Http.*` calls to Σ or Σ#. Th
 
 ## Security and limits
 
-Requests are made by the dedicated/integrated server process. J's Net is designed not to connect to the server's loopback or hosting services: it rejects loopback, private, link-local, multicast, reserved/documentation, metadata, and non-global IPv6 addresses; validates every DNS answer and connects directly to a validated numeric address to resist DNS rebinding; allows only HTTP on port 80 and HTTPS on port 443; performs TLS hostname verification; and refuses redirects. DNS uses the host OS resolver. Responses are limited to 1 MiB, headers and trailers to 16 KiB, response reading to 20 seconds, connect attempts to 5 seconds per address, and idle socket reads to 15 seconds. Requests are asynchronous, with four active jobs per machine, four worker threads total, at most 128 retained jobs, and a five-minute result lifetime. Only GET is currently implemented; compressed response encodings are refused.
+Requests are made by the dedicated/integrated server process. J's Net is designed not to connect to the server's loopback or hosting services: it rejects loopback, private, link-local, multicast, reserved/documentation, metadata, and non-global IPv6 addresses; validates every DNS answer and connects directly to a validated numeric address to resist DNS rebinding; allows only HTTP on port 80 and HTTPS on port 443; performs TLS hostname verification; and refuses redirects. DNS uses the host OS resolver. Responses are limited to 1 MiB, headers and trailers to 16 KiB, response reading to 20 seconds, connect attempts to 5 seconds per address, and idle socket reads to 15 seconds. There are at most four active requests per machine and four HTTP worker threads total. Only GET is currently implemented; compressed response encodings are refused.
 
 These are in-process safeguards, not a substitute for operating-system or hosting-provider network egress controls. A server operator who needs a strict outbound allowlist should enforce it at the firewall or hosting layer as well. DNS resolution itself is performed by the host resolver and is outside the socket timeouts.
 
