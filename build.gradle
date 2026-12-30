@@ -1,7 +1,8 @@
 plugins {
     id 'java-library'
     id 'maven-publish'
-    id 'net.neoforged.moddev' version '2.0.152'
+    id 'net.neoforged.moddev' version '2.0.141'
+    id 'dev.jstech.core' version '0.6.9a'
     id 'idea'
 }
 
@@ -27,7 +28,10 @@ sourceSets.main.resources {
 }
 
 repositories {
-    // Add here additional repositories if required by some of the dependencies below.
+    // J's Core and J's Computers are installed here by the upstream development build.
+    mavenLocal {
+        content { includeGroup 'dev.jstech' }
+    }
 }
 
 base {
@@ -116,6 +120,10 @@ configurations {
 }
 
 dependencies {
+    // The upstream Maven module is named 'computers' (its mod id remains 'jsc'); do not bundle or publish it.
+    compileOnly("dev.jstech:computers:${jstech_series_version}") { transitive = false }
+    localRuntime("dev.jstech:computers:${jstech_series_version}") { transitive = false }
+
     // Example optional mod dependency with JEI
     // The JEI API is declared for compile time use, while the full JEI artifact is used at runtime
     // compileOnly "mezz.jei:jei-${mc_version}-common-api:${jei_version}"
@@ -149,8 +157,10 @@ var generateModMetadata = tasks.register("generateModMetadata", ProcessResources
             loader_version_range   : loader_version_range,
             mod_id                 : mod_id,
             mod_name               : mod_name,
+            mod_description        : mod_description,
             mod_license            : mod_license,
             mod_version            : mod_version,
+            jstech_series_version  : jstech_series_version,
     ]
     inputs.properties replaceProperties
     expand replaceProperties
