@@ -34,10 +34,11 @@ import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
-/** Asynchronous, server-side, public-only HTTP(S) GET service with DNS-pinned connections. */
+/** Asynchronous, server-side, public-only HTTP(S) service with DNS-pinned connections. */
 public final class HttpService {
 
     public static final int MAX_BODY_BYTES = 1_048_576;
+    private static final int MAX_REQUEST_BODY_BYTES = 2_097_152;
     private static final int MAX_JOBS_PER_MACHINE = 4;
     private static final int MAX_JOBS = 128;
     private static final int MAX_HEADER_BYTES = 16_384;
@@ -53,17 +54,43 @@ public final class HttpService {
     }
 
     /** Queues a GET and gives its foreground process a private, in-memory handle. */
-    static synchronized StartResult start(final String machineKey, final String rawUrl) {
+    static StartResult start(final String machineKey, final String rawUrl) {
+        return start(machineKey, "GET", rawUrl, new byte[0], Set.of(), MAX_BODY_BYTES);
+    }
+
+    /** Queues a bounded GET for an explicitly allow-listed host. */
+    static StartResult startGet(final String machineKey, final String rawUrl, final Set<String> allowedHosts,
+                                final int maxResponseBytes) {
+        return start(machineKey, "GET", rawUrl, new byte[0], allowedHosts, maxResponseBytes);
+    }
+
+    /** Queues a bounded form POST for an explicitly allow-listed host. */
+    static StartResult startPost(final String machineKey, final String rawUrl, final byte[] body,
+                                 final Set<String> allowedHosts, final int maxResponseBytes) {
+        return start(machineKey, "POST", rawUrl, body, allowedHosts, maxResponseBytes);
+    }
+
+    private static synchronized StartResult start(final String machineKey, final String method, final String rawUrl,
+                                                   final byte[] body, final Set<String> allowedHosts,
+                                                   final int maxResponseBytes) {
         cleanup();
         if (machineKey == null || machineKey.isBlank()) {
             return StartResult.fail("no machine identity");
+        }
+        if ((!method.equals("GET") && !method.equals("POST")) || maxResponseBytes < 1
+                || maxResponseBytes > MAX_BODY_BYTES) {
+            return StartResult.fail("invalid HTTP request options");
+        }
+        if (body == null || body.length > MAX_REQUEST_BODY_BYTES) {
+            return StartResult.fail("request body exceeds 2 MiB limit");
         }
         final long active = JOBS.stream().filter(job -> job.machineKey.equals(machineKey)
                 && !job.done()).count();
         if (active >= MAX_JOBS_PER_MACHINE || JOBS.size() >= MAX_JOBS) {
             return StartResult.fail("HTTP request limit reached");
         }
-        final Job job = new Job(machineKey, rawUrl == null ? "" : rawUrl.strip());
+        final Job job = new Job(machineKey, rawUrl == null ? "" : rawUrl.strip(), method, body,
+                allowedHosts == null ? Set.of() : Set.copyOf(allowedHosts), maxResponseBytes);
         JOBS.add(job);
         CompletableFuture.runAsync(() -> execute(job), EXECUTOR);
         return StartResult.ok(new Transfer(job));
@@ -123,7 +150,7 @@ public final class HttpService {
             if (job.cancelled) {
                 return;
             }
-            final URI uri = safeUri(job.url);
+            final URI uri = safeUri(job.url, job.allowedHosts);
             if (job.cancelled) {
                 return;
             }
@@ -165,6 +192,11 @@ public final class HttpService {
 
     /** Resolves once, rejects every non-public answer, then connects to those numeric addresses directly. */
     static URI safeUri(final String raw) throws Exception {
+        return safeUri(raw, Set.of());
+    }
+
+    /** Resolves once, applies the optional exact-host allow-list, then rejects every non-public answer. */
+    static URI safeUri(final String raw, final Set<String> allowedHosts) throws Exception {
         if (raw == null || raw.isBlank() || raw.length() > 2_048) {
             throw new IllegalArgumentException("URL is missing or too long");
         }
@@ -187,6 +219,10 @@ public final class HttpService {
             throw new IllegalArgumentException("only standard HTTP/HTTPS ports 80 and 443 are allowed");
         }
         final String host = hostName(uri);
+        if (allowedHosts != null && !allowedHosts.isEmpty()
+                && allowedHosts.stream().map(value -> value.toLowerCase(Locale.ROOT)).noneMatch(host::equals)) {
+            throw new IllegalArgumentException("host is not in the configured allow-list");
+        }
         if (host.equals("localhost") || host.endsWith(".localhost") || host.endsWith(".local")
                 || host.equals("metadata.google.internal") || host.equals("metadata")) {
             throw new IllegalArgumentException("local and metadata hosts are blocked");
@@ -265,15 +301,21 @@ public final class HttpService {
                 final String authority = uri.getRawAuthority();
                 final String path = (uri.getRawPath() == null || uri.getRawPath().isEmpty() ? "/" : uri.getRawPath())
                         + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
-                final String request = "GET " + path + " HTTP/1.1\r\nHost: " + authority
-                        + "\r\nUser-Agent: JNet/0.1.2 (Minecraft add-on)\r\nAccept: text/*, application/json, "
-                        + "application/xml;q=0.9, */*;q=0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
+                final String request = job.method + " " + path + " HTTP/1.1\r\nHost: " + authority
+                        + "\r\nUser-Agent: JNet/0.1.3 (Minecraft add-on)\r\nAccept: text/*, application/json, "
+                        + "application/xml;q=0.9, */*;q=0.1\r\nAccept-Encoding: identity\r\n"
+                        + (job.method.equals("POST") ? "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n"
+                                + "Content-Length: " + job.requestBody.length + "\r\n" : "")
+                        + "Connection: close\r\n\r\n";
                 output.write(request.getBytes(StandardCharsets.US_ASCII));
+                if (job.method.equals("POST")) {
+                    output.write(job.requestBody);
+                }
                 output.flush();
                 final long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
                 final BufferedInputStream input = new BufferedInputStream(
                         new DeadlineInputStream(transport, transport.getInputStream(), deadline));
-                return readResponse(input);
+                return readResponse(input, job.maxResponseBytes);
             } finally {
                 job.activeSocket = null;
                 if (transport != plain) {
@@ -285,7 +327,26 @@ public final class HttpService {
         }
     }
 
+    /** Local loopback seam used only by unit tests to exercise real HTTP request/response exchange with a mock server. */
+    static Response requestForTest(final URI uri, final String method, final byte[] body,
+                                   final int maxResponseBytes) throws Exception {
+        if (!uri.getScheme().equalsIgnoreCase("http") || uri.getHost() == null || uri.getPort() < 1
+                || (!method.equals("GET") && !method.equals("POST"))
+                || maxResponseBytes < 1 || maxResponseBytes > MAX_BODY_BYTES) {
+            throw new IllegalArgumentException("invalid mock-server request");
+        }
+        final String host = hostName(uri);
+        final InetAddress address = InetAddress.getByName(host);
+        final Job job = new Job("test", uri.toString(), method, body == null ? new byte[0] : body, Set.of(),
+                maxResponseBytes);
+        return requestAt(uri, host, uri.getPort(), address, job);
+    }
+
     static Response readResponse(final InputStream input) throws Exception {
+        return readResponse(input, MAX_BODY_BYTES);
+    }
+
+    static Response readResponse(final InputStream input, final int maxBodyBytes) throws Exception {
         int headerBytes = 0;
         String statusLine = readLine(input);
         if (statusLine == null || !statusLine.startsWith("HTTP/1.")) {
@@ -318,7 +379,7 @@ public final class HttpService {
         final ByteArrayOutputStream body = new ByteArrayOutputStream();
         final String transfer = headers.getOrDefault("transfer-encoding", "").toLowerCase(Locale.ROOT);
         if (transfer.contains("chunked")) {
-            readChunked(input, body);
+            readChunked(input, body, maxBodyBytes);
         } else {
             final String lengthHeader = headers.get("content-length");
             if (lengthHeader != null) {
@@ -328,12 +389,12 @@ public final class HttpService {
                 } catch (final NumberFormatException invalid) {
                     throw new IllegalArgumentException("invalid Content-Length");
                 }
-                if (length < 0 || length > MAX_BODY_BYTES) {
-                    throw new IllegalArgumentException("response exceeds 1 MiB limit");
+                if (length < 0 || length > maxBodyBytes) {
+                    throw new IllegalArgumentException("response exceeds " + maxBodyBytes + " byte limit");
                 }
                 readExactly(input, body, (int) length);
             } else {
-                readToEnd(input, body);
+                readToEnd(input, body, maxBodyBytes);
             }
         }
         return new Response(statusCode, body.toString(StandardCharsets.UTF_8),
@@ -405,7 +466,8 @@ public final class HttpService {
         }
     }
 
-    private static void readChunked(final InputStream input, final ByteArrayOutputStream body) throws Exception {
+    private static void readChunked(final InputStream input, final ByteArrayOutputStream body,
+                                   final int maxBodyBytes) throws Exception {
         while (true) {
             final String line = readLine(input);
             if (line == null) {
@@ -418,8 +480,8 @@ public final class HttpService {
             } catch (final NumberFormatException invalid) {
                 throw new IllegalArgumentException("invalid chunk size");
             }
-            if (size < 0 || (long) body.size() + size > MAX_BODY_BYTES) {
-                throw new IllegalArgumentException("response exceeds 1 MiB limit");
+            if (size < 0 || (long) body.size() + size > maxBodyBytes) {
+                throw new IllegalArgumentException("response exceeds " + maxBodyBytes + " byte limit");
             }
             if (size == 0) {
                 int trailerBytes = 0;
@@ -458,12 +520,13 @@ public final class HttpService {
         }
     }
 
-    private static void readToEnd(final InputStream input, final ByteArrayOutputStream out) throws Exception {
+    private static void readToEnd(final InputStream input, final ByteArrayOutputStream out,
+                                  final int maxBodyBytes) throws Exception {
         final byte[] buffer = new byte[8192];
         int count;
         while ((count = input.read(buffer)) >= 0) {
-            if ((long) out.size() + count > MAX_BODY_BYTES) {
-                throw new IllegalArgumentException("response exceeds 1 MiB limit");
+            if ((long) out.size() + count > maxBodyBytes) {
+                throw new IllegalArgumentException("response exceeds " + maxBodyBytes + " byte limit");
             }
             out.write(buffer, 0, count);
         }
@@ -545,6 +608,10 @@ public final class HttpService {
     private static final class Job {
         private final String machineKey;
         private final String url;
+        private final String method;
+        private final byte[] requestBody;
+        private final Set<String> allowedHosts;
+        private final int maxResponseBytes;
         private final long created = System.currentTimeMillis();
         private final AtomicReference<State> state = new AtomicReference<>(State.PENDING);
         private volatile int statusCode;
@@ -554,9 +621,14 @@ public final class HttpService {
         private volatile Socket activeSocket;
         private volatile boolean cancelled;
 
-        private Job(final String machineKey, final String url) {
+        private Job(final String machineKey, final String url, final String method, final byte[] requestBody,
+                    final Set<String> allowedHosts, final int maxResponseBytes) {
             this.machineKey = machineKey;
             this.url = url;
+            this.method = method;
+            this.requestBody = requestBody.clone();
+            this.allowedHosts = allowedHosts;
+            this.maxResponseBytes = maxResponseBytes;
         }
 
         private boolean done() {
