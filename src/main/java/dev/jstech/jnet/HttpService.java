@@ -266,7 +266,7 @@ public final class HttpService {
                 final String path = (uri.getRawPath() == null || uri.getRawPath().isEmpty() ? "/" : uri.getRawPath())
                         + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery());
                 final String request = "GET " + path + " HTTP/1.1\r\nHost: " + authority
-                        + "\r\nUser-Agent: JNet/0.1.1 (Minecraft add-on)\r\nAccept: text/*, application/json, "
+                        + "\r\nUser-Agent: JNet/0.1.2 (Minecraft add-on)\r\nAccept: text/*, application/json, "
                         + "application/xml;q=0.9, */*;q=0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n";
                 output.write(request.getBytes(StandardCharsets.US_ASCII));
                 output.flush();
