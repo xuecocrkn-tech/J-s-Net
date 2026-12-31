@@ -10,10 +10,13 @@ package dev.jstech.jnet;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 final class HttpServiceTest {
@@ -72,6 +75,33 @@ final class HttpServiceTest {
         assertEquals("index.html", HttpCommand.fileName("https://example.com/", "text/html; charset=utf-8"));
         assertEquals("page.htm", HttpCommand.fileName("https://example.com/page.htm", "text/html"));
         assertEquals("archive", HttpCommand.fileName("https://example.com/archive", "application/octet-stream"));
+    }
+
+    @Test
+    void emitsLongCurlOutputCompletelyInBoundedChunks() {
+        final String body = "x".repeat(40_000);
+        final HttpTransferProcess.CurlOutput output = new HttpTransferProcess.CurlOutput(body);
+        final List<String> chunks = new ArrayList<>();
+        String chunk;
+        while ((chunk = output.nextChunk(16_384)) != null) {
+            chunks.add(chunk);
+            assertTrue(chunk.length() <= 16_384);
+        }
+
+        assertEquals(3, chunks.size());
+        assertEquals(body, String.join("", chunks));
+    }
+
+    @Test
+    void preservesEmptyAndTrailingCurlLines() {
+        final HttpTransferProcess.CurlOutput output = new HttpTransferProcess.CurlOutput("first\n\nlast\n");
+        final List<String> lines = new ArrayList<>();
+        String line;
+        while ((line = output.nextChunk(16_384)) != null) {
+            lines.add(line);
+        }
+
+        assertEquals(List.of("first", "", "last", ""), lines);
     }
 
     private static HttpService.Response parse(final String raw) throws Exception {

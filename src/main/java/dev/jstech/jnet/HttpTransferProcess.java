@@ -14,22 +14,23 @@ import dev.jstech.computers.program.tty.ITtyProcess;
 import dev.jstech.computers.program.tty.ITtySink;
 import dev.jstech.computers.program.tty.TtyQuestion;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.jetbrains.annotations.Nullable;
 
 /** Runs an already-queued HTTP request in front of the terminal while its worker remains off the server tick. */
 final class HttpTransferProcess implements ITtyProcess {
 
-    private static final int MAX_CURL_OUTPUT_CHARS = 16_384;
+    private static final int MAX_CURL_OUTPUT_CHARS_PER_TICK = 16_384;
     private static final int MAX_LINES_PER_TICK = 64;
 
     private final String command;
     private final HttpService.Transfer transfer;
     private final String requestedDestination;
     private final ICliComputer computer;
-    private List<String> pendingLines = List.of();
-    private int nextLine;
+    private CurlOutput curlOutput;
+    private boolean curlHttpError;
+    private int curlStatusCode;
     private boolean over;
 
     HttpTransferProcess(final String command, final HttpService.Transfer transfer,
@@ -50,12 +51,8 @@ final class HttpTransferProcess implements ITtyProcess {
         if (this.over) {
             return;
         }
-        if (this.nextLine < this.pendingLines.size()) {
-            this.flushLines(out);
-            return;
-        }
-        if (!this.pendingLines.isEmpty()) {
-            this.over = true;
+        if (this.curlOutput != null) {
+            this.flushCurlOutput(out);
             return;
         }
 
@@ -79,11 +76,7 @@ final class HttpTransferProcess implements ITtyProcess {
             this.finish();
         } else {
             this.prepareCurlOutput(result);
-            if (this.pendingLines.isEmpty()) {
-                this.finish();
-            } else {
-                this.flushLines(out);
-            }
+            this.flushCurlOutput(out);
         }
     }
 
@@ -106,34 +99,33 @@ final class HttpTransferProcess implements ITtyProcess {
     }
 
     private void prepareCurlOutput(final HttpService.Result result) {
-        final String body = result.body();
-        final int limit = Math.min(body.length(), MAX_CURL_OUTPUT_CHARS);
-        final String visible = body.substring(0, limit);
-        final List<String> lines = new ArrayList<>(List.of(visible.split("\\R", -1)));
-        if (body.length() > limit) {
-            lines.add("curl: response truncated at 16 KiB");
-        }
-        if (result.state().equals("HTTP_ERROR")) {
-            lines.add("curl: HTTP " + result.statusCode());
-        }
-        this.pendingLines = List.copyOf(lines);
-        this.nextLine = 0;
+        this.curlOutput = new CurlOutput(result.body());
+        this.curlHttpError = result.state().equals("HTTP_ERROR");
+        this.curlStatusCode = result.statusCode();
     }
 
-    private void flushLines(@Nullable final ITtySink out) {
-        final int end = Math.min(this.pendingLines.size(), this.nextLine + MAX_LINES_PER_TICK);
-        if (out != null) {
-            for (; this.nextLine < end; this.nextLine++) {
-                final String line = this.pendingLines.get(this.nextLine);
+    private void flushCurlOutput(@Nullable final ITtySink out) {
+        int emittedLines = 0;
+        int emittedChars = 0;
+        while (emittedLines < MAX_LINES_PER_TICK && emittedChars < MAX_CURL_OUTPUT_CHARS_PER_TICK) {
+            final String line = this.curlOutput.nextChunk(MAX_CURL_OUTPUT_CHARS_PER_TICK - emittedChars);
+            if (line == null) {
+                break;
+            }
+            if (out != null) {
                 final CliStyle style = line.startsWith("curl: HTTP ") ? CliStyle.ERROR : CliStyle.PLAIN;
                 out.line(new CliLine(line, style));
             }
-        } else {
-            this.nextLine = end;
+            emittedLines++;
+            emittedChars += line.length();
         }
-        if (this.nextLine >= this.pendingLines.size()) {
-            this.pendingLines = List.of();
-            this.nextLine = 0;
+
+        if (this.curlOutput.isFinished()) {
+            this.curlOutput = null;
+            if (this.curlHttpError) {
+                this.say(out, "curl: HTTP " + this.curlStatusCode, CliStyle.ERROR);
+                this.curlHttpError = false;
+            }
             this.finish();
         }
     }
@@ -159,8 +151,8 @@ final class HttpTransferProcess implements ITtyProcess {
     public void interrupt(final long now, @Nullable final ITtySink out) {
         this.say(out, "^C", CliStyle.PLAIN);
         HttpService.cancel(this.transfer);
+        this.curlOutput = null;
         this.finish();
-        this.pendingLines = List.of();
     }
 
     private void finish() {
@@ -171,5 +163,63 @@ final class HttpTransferProcess implements ITtyProcess {
     @Override
     public boolean over() {
         return this.over;
+    }
+
+    /** Lazily splits a response into terminal lines without allocating a list proportional to line count. */
+    static final class CurlOutput {
+
+        private static final Pattern LINE_BREAK = Pattern.compile("\\R");
+
+        private final String body;
+        private final Matcher lineBreaks;
+        private int lineStart;
+        private int lineEnd = -1;
+        private int breakEnd = -1;
+        private boolean finished;
+
+        CurlOutput(final String body) {
+            this.body = body;
+            this.lineBreaks = LINE_BREAK.matcher(body);
+        }
+
+        /** Returns the next bounded text fragment, an empty string for an empty line, or null when complete. */
+        @Nullable
+        String nextChunk(final int maxChars) {
+            if (this.finished) {
+                return null;
+            }
+            if (maxChars < 1) {
+                throw new IllegalArgumentException("maxChars must be positive");
+            }
+            if (this.lineEnd < 0) {
+                if (this.lineBreaks.find()) {
+                    this.lineEnd = this.lineBreaks.start();
+                    this.breakEnd = this.lineBreaks.end();
+                } else {
+                    this.lineEnd = this.body.length();
+                    this.breakEnd = -1;
+                }
+            }
+
+            final int remaining = this.lineEnd - this.lineStart;
+            final int length = Math.min(remaining, maxChars);
+            final String chunk = this.body.substring(this.lineStart, this.lineStart + length);
+            if (length == remaining) {
+                if (this.breakEnd >= 0) {
+                    this.lineStart = this.breakEnd;
+                    this.lineEnd = -1;
+                    this.breakEnd = -1;
+                } else {
+                    this.finished = true;
+                }
+            } else {
+                this.lineStart += length;
+            }
+            return chunk;
+        }
+
+        boolean isFinished() {
+            return this.finished;
+        }
     }
 }

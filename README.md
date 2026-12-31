@@ -22,7 +22,7 @@ curl https://example.com/
 
 `wget` saves the UTF-8 response to a filename derived from the URL. When the response has `Content-Type: text/html`, the automatic filename ends in `.html` (unless it already ends in `.html` or `.htm`); a URL with no filename or a trailing slash becomes `index.html` for an HTML response. For other response types, the URL path leaf is used, or `index` if the path has no filename. An explicitly supplied destination is used as typed. The computer needs a filesystem.
 
-`curl` prints the response body directly in the terminal, up to 16 KiB of displayed text. Both commands run as normal foreground terminal jobs; Ctrl+C interrupts the active request and returns the prompt.
+`curl` prints the complete response body in the terminal, subject to the 1 MiB response limit. Output is paced at up to 16 KiB or 64 terminal lines per server tick, so longer responses continue over subsequent ticks instead of being truncated. Very long individual lines may be split into terminal-sized chunks. Both commands run as normal foreground terminal jobs; Ctrl+C interrupts the active request and returns the prompt.
 
 ### Σ / Σ# support
 
