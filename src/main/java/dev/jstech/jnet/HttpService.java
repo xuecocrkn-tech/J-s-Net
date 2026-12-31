@@ -164,7 +164,7 @@ public final class HttpService {
     }
 
     /** Resolves once, rejects every non-public answer, then connects to those numeric addresses directly. */
-    private static URI safeUri(final String raw) throws Exception {
+    static URI safeUri(final String raw) throws Exception {
         if (raw == null || raw.isBlank() || raw.length() > 2_048) {
             throw new IllegalArgumentException("URL is missing or too long");
         }
@@ -285,7 +285,7 @@ public final class HttpService {
         }
     }
 
-    private static Response readResponse(final BufferedInputStream input) throws Exception {
+    static Response readResponse(final InputStream input) throws Exception {
         int headerBytes = 0;
         String statusLine = readLine(input);
         if (statusLine == null || !statusLine.startsWith("HTTP/1.")) {
@@ -481,7 +481,7 @@ public final class HttpService {
         return host.matches("[0-9.]+") && host.indexOf('.') >= 0;
     }
 
-    private static boolean publicAddress(final InetAddress address) {
+    static boolean publicAddress(final InetAddress address) {
         if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress()
                 || address.isSiteLocalAddress() || address.isMulticastAddress()) {
             return false;
@@ -564,7 +564,7 @@ public final class HttpService {
         }
     }
 
-    private record Response(int statusCode, String body, String contentType) { }
+    record Response(int statusCode, String body, String contentType) { }
 
     /** Applies one absolute response deadline, rather than allowing an endless slow-drip response. */
     private static final class DeadlineInputStream extends InputStream {

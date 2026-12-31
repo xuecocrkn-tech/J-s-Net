@@ -51,11 +51,12 @@ Then, from the J's Net repository root, use Java 21:
 
 ```sh
 ./gradlew build
+./gradlew test
 ./gradlew runClient
 ./gradlew runServer
 ```
 
-The add-on resolves the J's Core Gradle plugin and J's Computers development artifact from Maven Local. The built mod metadata requires both `jscore` and `jsc` at the matching upstream version; neither is bundled into J's Net.
+`build` runs the unit tests; use `test` to run them without packaging the mod. The GitHub Actions workflow checks out J's Tech Series `v0.6.9a` and publishes the required development artifacts to Maven Local before building this add-on. The add-on resolves the J's Core Gradle plugin and J's Computers development artifact from Maven Local. The built mod metadata requires both `jscore` and `jsc` at the matching upstream version; neither is bundled into J's Net.
 
 ## Mapping names
 

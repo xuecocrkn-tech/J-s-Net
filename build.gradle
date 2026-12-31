@@ -124,6 +124,14 @@ dependencies {
     compileOnly("dev.jstech:computers:${jstech_series_version}") { transitive = false }
     localRuntime("dev.jstech:computers:${jstech_series_version}") { transitive = false }
 
+    testCompileOnly("dev.jstech:computers:${jstech_series_version}") { transitive = false }
+    testCompileOnly("dev.jstech:core:${jstech_series_version}") { transitive = false }
+    testRuntimeOnly("dev.jstech:computers:${jstech_series_version}") { transitive = false }
+    testRuntimeOnly("dev.jstech:core:${jstech_series_version}") { transitive = false }
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+
     // Example optional mod dependency with JEI
     // The JEI API is declared for compile time use, while the full JEI artifact is used at runtime
     // compileOnly "mezz.jei:jei-${mc_version}-common-api:${jei_version}"
@@ -182,13 +190,17 @@ publishing {
     }
     repositories {
         maven {
-            url "file://${project.projectDir}/repo"
+            url = "file://${project.projectDir}/repo"
         }
     }
 }
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8' // Use the UTF-8 charset for Java compilation
+}
+
+tasks.withType(Test).configureEach {
+    useJUnitPlatform()
 }
 
 // IDEA no longer automatically downloads sources/javadoc jars for dependencies, so we need to explicitly enable the behavior.
