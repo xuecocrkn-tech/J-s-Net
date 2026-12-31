@@ -21,5 +21,22 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build with Gradle
+      - name: Checkout matching J's Tech Series release
+        uses: actions/checkout@v4
+        with:
+          repository: jvpts11/js-tech-series
+          ref: v0.6.9a
+          path: .ci/js-tech-series
+
+      - name: Publish upstream development artifacts to Maven Local
+        working-directory: .ci/js-tech-series
+        run: >-
+          ./gradlew -Prelease
+          :core:publishToMavenLocal
+          :computers:publishToMavenLocal
+          :testkit:publishToMavenLocal
+          :gradle-plugin:publishToMavenLocal
+          --no-daemon
+
+      - name: Build and test with Gradle
         run: ./gradlew build
