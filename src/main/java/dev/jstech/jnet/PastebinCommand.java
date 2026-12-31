@@ -183,10 +183,6 @@ public final class PastebinCommand implements ICliCommand {
             context.out().error("pastebin put: empty files cannot be uploaded.");
             return;
         }
-        if (codeBytes.length > PastebinConfig.MAX_PASTE_BYTES) {
-            context.out().error("pastebin put: file exceeds the 512 KiB limit.");
-            return;
-        }
         if (!this.takeRateLimit(computer)) {
             context.out().error("pastebin: rate limit reached; wait a few seconds before trying again.");
             return;
@@ -205,7 +201,7 @@ public final class PastebinCommand implements ICliCommand {
         final byte[] form = formEncode(fields).getBytes(StandardCharsets.UTF_8);
         final HttpService.StartResult started = HttpService.startPost(machineKey(computer),
                 "https://pastebin.com/api/api_post.php", form, PastebinConfig.allowedHosts(),
-                PastebinConfig.MAX_PASTE_BYTES);
+                HttpService.MAX_BODY_BYTES);
         if (!started.ok()) {
             context.out().error("pastebin put: " + started.error());
             return;
@@ -268,10 +264,10 @@ public final class PastebinCommand implements ICliCommand {
             fields.put("api_paste_key", code);
             final byte[] body = formEncode(fields).getBytes(StandardCharsets.UTF_8);
             return HttpService.startPost(machineKey(computer), "https://pastebin.com/api/api_raw.php", body,
-                    PastebinConfig.allowedHosts(), PastebinConfig.MAX_PASTE_BYTES);
+                    PastebinConfig.allowedHosts(), HttpService.MAX_BODY_BYTES);
         }
         return HttpService.startGet(machineKey(computer), "https://pastebin.com/raw/" + code,
-                PastebinConfig.allowedHosts(), PastebinConfig.MAX_PASTE_BYTES);
+                PastebinConfig.allowedHosts(), HttpService.MAX_BODY_BYTES);
     }
 
     static String authenticatedRawForm(final String devKey, final String userKey, final String code) {

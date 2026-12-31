@@ -33,7 +33,8 @@ final class PastebinHttpMockServerTest {
         });
         try {
             final HttpService.Response response = HttpService.requestForTest(endpoint(server, "/api/api_post.php"),
-                    "POST", "api_option=paste&api_paste_code=hello+world".getBytes(StandardCharsets.UTF_8), 512 * 1024);
+                    "POST", "api_option=paste&api_paste_code=hello+world".getBytes(StandardCharsets.UTF_8),
+                    HttpService.MAX_BODY_BYTES);
 
             assertEquals("POST", method.get());
             assertTrue(contentType.get().startsWith("application/x-www-form-urlencoded"));
@@ -59,7 +60,7 @@ final class PastebinHttpMockServerTest {
             final byte[] form = PastebinCommand.authenticatedRawForm("dev-key", "user-key", "AbCd1234")
                     .getBytes(StandardCharsets.UTF_8);
             final HttpService.Response response = HttpService.requestForTest(
-                    endpoint(server, "/api/api_raw.php"), "POST", form, 512 * 1024);
+                    endpoint(server, "/api/api_raw.php"), "POST", form, HttpService.MAX_BODY_BYTES);
 
             assertEquals("/api/api_raw.php", path.get());
             assertEquals("api_option=show_paste&api_dev_key=dev-key&api_user_key=user-key&api_paste_key=AbCd1234",
@@ -84,13 +85,13 @@ final class PastebinHttpMockServerTest {
         });
         try {
             final HttpService.Response found = HttpService.requestForTest(endpoint(server, "/raw/AbCd1234"),
-                    "GET", new byte[0], 512 * 1024);
+                    "GET", new byte[0], HttpService.MAX_BODY_BYTES);
             assertEquals("/raw/AbCd1234", path.get());
             assertEquals(200, found.statusCode());
             assertEquals("class Main { }", found.body());
 
             final HttpService.Response missing = HttpService.requestForTest(endpoint(server, "/raw/Missing1"),
-                    "GET", new byte[0], 512 * 1024);
+                    "GET", new byte[0], HttpService.MAX_BODY_BYTES);
             assertEquals(404, missing.statusCode());
         } finally {
             server.stop(0);

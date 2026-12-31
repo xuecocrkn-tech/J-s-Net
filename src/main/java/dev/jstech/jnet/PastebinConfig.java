@@ -16,7 +16,6 @@ import net.neoforged.neoforge.common.ModConfigSpec;
 /** Server settings for the Pastebin terminal command. Credentials are never logged or bundled. */
 public final class PastebinConfig {
 
-    public static final int MAX_PASTE_BYTES = 512 * 1024;
     public static final int REQUEST_INTERVAL_SECONDS = 5;
 
     private static final ModConfigSpec.Builder BUILDER = new ModConfigSpec.Builder();
